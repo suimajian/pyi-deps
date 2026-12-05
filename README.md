@@ -159,9 +159,13 @@ losing the submodule hint.
 
 ## Status
 
-0.1.2 — on PyPI (`pip install pyi-deps`); 0.1.1 is yanked and 0.1.0 is yanked as
-well. 0.1.1 shipped without `__main__.py`, so `python -m pyi_deps` failed; 0.1.0
-additionally carried the pre-release README. Trusted Publishing (OIDC) does the upload,
+0.1.3 — on PyPI (`pip install pyi-deps`); 0.1.1 is yanked and 0.1.0 is yanked as
+well. 0.1.3 reads each file with the encoding Python itself would use, so a UTF-8
+BOM (what Visual Studio and Notepad write) or a `# -*- coding: gbk -*-` cookie no
+longer aborts the scan, and a mistyped `--root` is an argument error instead of a
+silent "0 imports" that hides every dependency. 0.1.1 shipped without
+`__main__.py`, so `python -m pyi_deps` failed; 0.1.0 additionally carried the
+pre-release README. Trusted Publishing (OIDC) does the upload,
 so no token lives in this repository. Tags (`v*`) build sdist + wheel and attach
 them to the GitHub release.
 

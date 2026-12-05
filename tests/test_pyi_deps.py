@@ -3,6 +3,8 @@ from __future__ import annotations
 import ast
 import pathlib
 
+import pytest
+
 import pyi_deps
 from pyi_deps import main, render, scan
 
@@ -189,3 +191,39 @@ def test_readme_status_names_the_current_version():
     assert mod.__version__ in status.group(1), (
         f"README Status does not mention {mod.__version__}: {status.group(1)[:80]!r}"
     )
+
+
+# --- regressions -------------------------------------------------------------
+
+
+def test_utf8_bom_is_read(tmp_path):
+    """Visual Studio and Notepad write a BOM; Python compiles those files fine.
+
+    Reading them as plain UTF-8 left U+FEFF in the source and ``ast.parse``
+    raised ``SyntaxError: invalid non-printable character U+FEFF``.
+    """
+    (tmp_path / "bom.py").write_bytes("\ufeffimport requests\n".encode("utf-8"))
+    assert scan(tmp_path, resolve_submodules=False) == ["requests"]
+
+
+def test_pep263_coding_cookie_is_honoured(tmp_path):
+    """A ``# -*- coding: gbk -*-`` file is legal Python and must not abort the scan."""
+    source = "# -*- coding: gbk -*-\nimport requests\n# 中文注释\n"
+    (tmp_path / "gbk.py").write_bytes(source.encode("gbk"))
+    assert scan(tmp_path, resolve_submodules=False) == ["requests"]
+
+
+def test_missing_root_is_an_error_not_an_empty_result(tmp_path):
+    """A typo in --root must not silently emit a module that hides every import."""
+    out = tmp_path / "_deps.py"
+    with pytest.raises(SystemExit) as exc:
+        main(["--root", str(tmp_path / "no-such-dir"), "--out", str(out)])
+    assert exc.value.code == 2, "a bad argument should exit 2, like argparse"
+    assert not out.exists(), "no file may be written for a root that does not exist"
+
+
+def test_directory_named_like_a_module_is_skipped(tmp_path):
+    """``rglob('*.py')`` matches directories too; opening one raised PermissionError."""
+    (tmp_path / "weird.py").mkdir()
+    (tmp_path / "real.py").write_text("import requests\n", encoding="utf-8")
+    assert scan(tmp_path, resolve_submodules=False) == ["requests"]
