@@ -141,14 +141,18 @@ def test_cli_accepts_local_and_exclude(tmp_path):
     assert "import PIL" not in text
 
 
-def test_syntax_error_in_source_propagates(tmp_path):
+def test_syntax_error_in_source_is_reported_not_raised(tmp_path):
+    """Superseded the old "propagate the SyntaxError" contract, deliberately.
+
+    Raising meant one broken file produced no dependency module at all, and the
+    frozen build then failed at runtime with ModuleNotFoundError — worse than the
+    bug it was reporting. The scan now records the file and keeps going; --strict
+    is how a caller asks for the old "stop the build" behaviour.
+    """
     root = _tree(tmp_path, {"bad.py": "def broken(:\n"})
-    try:
-        scan(root)
-    except SyntaxError:
-        pass
-    else:
-        raise AssertionError("scan() should surface a SyntaxError, not skip the file")
+    skipped: list[str] = []
+    assert scan(root, skipped=skipped) == []
+    assert len(skipped) == 1 and "SyntaxError" in skipped[0]
 
 
 def test_runs_as_a_module(tmp_path):
@@ -227,3 +231,56 @@ def test_directory_named_like_a_module_is_skipped(tmp_path):
     (tmp_path / "weird.py").mkdir()
     (tmp_path / "real.py").write_text("import requests\n", encoding="utf-8")
     assert scan(tmp_path, resolve_submodules=False) == ["requests"]
+
+
+def test_one_unparsable_file_does_not_hide_the_rest(tmp_path):
+    """A broken .py anywhere under --root must not cost the whole dependency list.
+
+    The scan used to call ``ast.parse`` unguarded, so a single leftover — an
+    editor's ``.#foo.py``, a half-saved file, a deliberately broken sample —
+    raised ``SyntaxError`` out of the build step. Nothing was generated, and the
+    frozen app then died with ``ModuleNotFoundError`` at runtime: the exact
+    failure this tool exists to prevent.
+    """
+    _tree(tmp_path, {
+        "good.py": "import requests\nimport numpy\n",
+        "bad.py": "def broken(:\n    pass\n",
+    })
+    skipped: list[str] = []
+    names = scan(tmp_path, resolve_submodules=False, skipped=skipped)
+    assert names == ["numpy", "requests"], names
+    assert len(skipped) == 1 and "bad.py" in skipped[0], skipped
+    assert "SyntaxError" in skipped[0]
+
+
+def test_unparsable_file_is_reported_not_swallowed(tmp_path, capsys):
+    """The CLI has to say which file it could not read; silence looks like success."""
+    _tree(tmp_path, {
+        "good.py": "import requests\n",
+        "bad.py": "def broken(:\n    pass\n",
+    })
+    out = tmp_path / "_deps.py"
+    code = main(["--root", str(tmp_path), "--out", str(out),
+                 "--no-submodules", "--include-stdlib"])
+    assert code == 0, "a skipped file is a warning, not a failed build"
+    assert out.exists()
+    err = capsys.readouterr().err
+    assert "bad.py" in err and "SyntaxError" in err, err
+
+
+def test_strict_flag_fails_the_build_on_a_skipped_file(tmp_path):
+    """Callers that would rather stop than ship a partial list can ask for it."""
+    _tree(tmp_path, {"good.py": "import requests\n", "bad.py": "x = (\n"})
+    out = tmp_path / "_deps.py"
+    code = main(["--root", str(tmp_path), "--out", str(out), "--strict"])
+    assert code == 1
+    assert out.exists(), "the partial list is still worth writing before failing"
+
+
+def test_scan_returns_sorted_and_unique(tmp_path):
+    """``sorted(set)`` is what makes the generated module diffable between builds."""
+    _tree(tmp_path, {
+        "a.py": "import requests\nimport numpy\nimport requests\n",
+        "b.py": "import numpy\nimport bs4\n",
+    })
+    assert scan(tmp_path, resolve_submodules=False) == ["bs4", "numpy", "requests"]

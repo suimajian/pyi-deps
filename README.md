@@ -159,13 +159,19 @@ losing the submodule hint.
 
 ## Status
 
-0.1.3 — on PyPI (`pip install pyi-deps`); 0.1.1 is yanked and 0.1.0 is yanked as
-well. 0.1.3 reads each file with the encoding Python itself would use, so a UTF-8
-BOM (what Visual Studio and Notepad write) or a `# -*- coding: gbk -*-` cookie no
-longer aborts the scan, and a mistyped `--root` is an argument error instead of a
-silent "0 imports" that hides every dependency. 0.1.1 shipped without
-`__main__.py`, so `python -m pyi_deps` failed; 0.1.0 additionally carried the
-pre-release README. Trusted Publishing (OIDC) does the upload,
+0.1.4 — on PyPI (`pip install pyi-deps`); 0.1.1 is yanked and 0.1.0 is yanked as
+well. 0.1.4 stops one unparsable file from hiding every other dependency: a
+`SyntaxError` (or a null byte, or a file that disappears mid-read) used to abort
+the whole scan, so the generated module was empty and the frozen build failed at
+runtime with exactly the `ModuleNotFoundError` this tool exists to prevent. Those
+files are now skipped and reported, and `--strict` turns any skip into a failing
+exit code — with the partial module still written, so you can inspect it. 0.1.3
+reads each file with the encoding Python itself would use, so a UTF-8 BOM (what
+Visual Studio and Notepad write) or a `# -*- coding: gbk -*-` cookie no longer
+aborts the scan, and a mistyped `--root` is an argument error instead of a silent
+"0 imports" that hides every dependency. 0.1.1 shipped without `__main__.py`, so
+`python -m pyi_deps` failed; 0.1.0 additionally carried the pre-release README.
+Trusted Publishing (OIDC) does the upload,
 so no token lives in this repository. Tags (`v*`) build sdist + wheel and attach
 them to the GitHub release.
 
@@ -174,6 +180,9 @@ them to the GitHub release.
 ```bash
 python -m pytest -q
 ```
+
+Twenty-four cases, including a directory with one good file and one that does not
+parse, to prove the good file's imports still come out.
 
 ## Licence
 

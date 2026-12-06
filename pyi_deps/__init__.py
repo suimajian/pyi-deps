@@ -26,7 +26,7 @@ and adds ``Crypto.Cipher.AES`` when it resolves.
 
 from __future__ import annotations
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 import argparse
 import ast
@@ -101,7 +101,7 @@ def _stdlib_names() -> frozenset:
 
 def scan(root: str | Path, *, local_modules: Iterable[str] = (),
          exclude_prefixes: Iterable[str] = (), resolve_submodules: bool = True,
-         include_stdlib: bool = False) -> list[str]:
+         include_stdlib: bool = False, skipped: list[str] | None = None) -> list[str]:
     """Return every import found under *root*, sorted and unique.
 
     Standard library names are dropped by default: the generated module is meant
@@ -116,6 +116,14 @@ def scan(root: str | Path, *, local_modules: Iterable[str] = (),
     it off when cross-building. That heuristic uses
     :func:`importlib.util.find_spec`, which imports the parent package — run it in
     the same throwaway environment you build in.
+
+    A file that cannot be parsed is reported through *skipped* (when given) and
+    the scan continues. Aborting on it was the worse failure: one broken leftover
+    — an editor's ``.#foo.py``, a half-saved file, a deliberately broken sample —
+    raised ``SyntaxError`` out of a build step and produced no dependency module
+    at all, so the frozen app died with ``ModuleNotFoundError`` at runtime. That
+    is exactly the symptom this tool exists to prevent. Callers that want the
+    strict behaviour can treat a non-empty *skipped* as an error.
     """
     local = set(local_modules)
     excludes = tuple(exclude_prefixes)
@@ -136,7 +144,17 @@ def scan(root: str | Path, *, local_modules: Iterable[str] = (),
             # rglob matches a *directory* named e.g. "weird.py"; opening it raises
             # PermissionError, which is not a useful way to learn that.
             continue
-        tree = ast.parse(_read_source(path), filename=str(path))
+        try:
+            source = _read_source(path)
+            tree = ast.parse(source, filename=str(path))
+        except (SyntaxError, UnicodeDecodeError, OSError, ValueError) as exc:
+            # ValueError covers source with a null byte ("source code string
+            # cannot contain null bytes"); OSError covers a file that vanished or
+            # cannot be read between rglob and open.
+            if skipped is None:
+                continue
+            skipped.append(f"{path}: {type(exc).__name__}: {exc}")
+            continue
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -202,23 +220,34 @@ def main(argv: list[str] | None = None) -> int:
                         help="skip the 'from package import module' resolution")
     parser.add_argument("--include-stdlib", action="store_true",
                         help="also list standard library modules (off by default)")
+    parser.add_argument("--strict", action="store_true",
+                        help="exit 1 when any .py file could not be parsed")
     args = parser.parse_args(argv)
 
+    skipped: list[str] = []
     try:
         names = scan(args.root, local_modules=args.local, exclude_prefixes=args.exclude,
                      resolve_submodules=not args.no_submodules,
-                     include_stdlib=args.include_stdlib)
+                     include_stdlib=args.include_stdlib, skipped=skipped)
     except FileNotFoundError as exc:
         # Argparse exits 2 for a bad invocation; this is one, and a traceback for a
         # mistyped path buries the one line the caller needs to read.
         parser.error(str(exc))
         raise AssertionError("unreachable: parser.error exits")
+    for note in skipped:
+        # stderr, so a build that redirects stdout still shows them.
+        print(f"pyi_deps: skipped {note}", file=sys.stderr)
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     # Path.write_text(newline=...) only exists from 3.10; Path.open does the job on 3.9.
     with out.open("w", encoding="utf-8", newline="\n") as handle:
         handle.write(render(names))
     print(f"pyi_deps: {len(names)} imports -> {out}")
+    if skipped and args.strict:
+        # Write first, then fail: the partial list is still the best thing to
+        # build with, and a build that stops here anyway should not also lose it.
+        print(f"pyi_deps: {len(skipped)} file(s) could not be parsed (--strict)", file=sys.stderr)
+        return 1
     return 0
 
 
