@@ -134,6 +134,12 @@ That check needs the packages installed on the scanning machine, which is why
 same throwaway environment you build in, or pass `--no-submodules` and accept
 losing the submodule hint.
 
+A parent package that *fails* on import — missing native dependency, absent
+config, a hard `sys.exit` — used to take the whole scan down with it, since the
+exception came out of `find_spec` and not out of your own code. Resolution is
+best-effort: any failure while probing a name now counts as "not a submodule" and
+the scan continues with the rest.
+
 ## Limits
 
 - Only static `import` / `from ... import` statements. `importlib.import_module(var)`
@@ -159,8 +165,13 @@ losing the submodule hint.
 
 ## Status
 
-0.1.4 — on PyPI (`pip install pyi-deps`); 0.1.1 is yanked and 0.1.0 is yanked as
-well. 0.1.4 stops one unparsable file from hiding every other dependency: a
+0.1.5 — on PyPI (`pip install pyi-deps`); 0.1.1 is yanked and 0.1.0 is yanked as
+well. 0.1.5 stops a broken parent package from taking the scan down: resolving
+`from pkg import name` calls `find_spec`, which imports `pkg`, so a package whose
+import raises (missing native dependency, absent config, a hard `sys.exit`) used
+to escape as an arbitrary exception and produce no dependency module at all. Any
+failure while probing a name now counts as "not a submodule". 0.1.4 stops one
+unparsable file from hiding every other dependency: a
 `SyntaxError` (or a null byte, or a file that disappears mid-read) used to abort
 the whole scan, so the generated module was empty and the frozen build failed at
 runtime with exactly the `ModuleNotFoundError` this tool exists to prevent. Those
@@ -181,7 +192,7 @@ them to the GitHub release.
 python -m pytest -q
 ```
 
-Twenty-four cases, including a directory with one good file and one that does not
+Twenty-six cases, including a directory with one good file and one that does not
 parse, to prove the good file's imports still come out.
 
 ## Licence

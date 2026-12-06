@@ -26,7 +26,7 @@ and adds ``Crypto.Cipher.AES`` when it resolves.
 
 from __future__ import annotations
 
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 
 import argparse
 import ast
@@ -63,9 +63,24 @@ def _read_source(path: Path) -> str:
 
 
 def _submodule_exists(name: str) -> bool:
+    """True when *name* is importable as a module or submodule.
+
+    ``find_spec`` does not only look at the filesystem: for a dotted name it
+    imports the parent package. A parent with a side effect that raises — a
+    missing native dependency, a config file that is not there yet, a hard
+    ``sys.exit`` on a bad environment — therefore escaped from ``scan`` as an
+    arbitrary exception and killed the whole build. The scan is best-effort by
+    design (see *skipped* in :func:`scan`), so anything that goes wrong while
+    resolving a name is a "no" here.
+
+    ``ImportError`` and its subclasses cover the normal cases; ``SystemExit``
+    and the generic ``Exception`` cover packages that misbehave on import.
+    """
     try:
         return importlib.util.find_spec(name) is not None
-    except (ImportError, AttributeError, ValueError):
+    except (ImportError, AttributeError, ValueError, SystemExit):
+        return False
+    except Exception:                        # a hostile/broken parent package
         return False
 
 

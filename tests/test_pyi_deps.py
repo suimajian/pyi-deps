@@ -284,3 +284,31 @@ def test_scan_returns_sorted_and_unique(tmp_path):
         "b.py": "import numpy\nimport bs4\n",
     })
     assert scan(tmp_path, resolve_submodules=False) == ["bs4", "numpy", "requests"]
+
+
+# --- regressions found while reviewing 0.1.4 ---------------------------------
+
+
+def test_a_parent_package_that_raises_does_not_kill_the_scan(tmp_path, monkeypatch):
+    """find_spec imports the parent package; a broken one must not escape."""
+    root = _tree(tmp_path, {"a.py": "from boom.pkg import thing\n"})
+
+    real = pyi_deps.importlib.util.find_spec
+
+    def exploding(name, *a, **kw):
+        if name.startswith("boom"):
+            raise RuntimeError("parent package blew up on import")
+        return real(name, *a, **kw)
+
+    monkeypatch.setattr(pyi_deps.importlib.util, "find_spec", exploding)
+    assert scan(root) == ["boom.pkg"]
+
+
+def test_a_parent_package_that_exits_does_not_kill_the_scan(tmp_path, monkeypatch):
+    root = _tree(tmp_path, {"a.py": "from boom.pkg import thing\n"})
+
+    def exiting(name, *a, **kw):
+        raise SystemExit(3)
+
+    monkeypatch.setattr(pyi_deps.importlib.util, "find_spec", exiting)
+    assert scan(root) == ["boom.pkg"]
