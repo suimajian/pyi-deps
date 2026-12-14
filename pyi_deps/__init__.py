@@ -26,13 +26,17 @@ and adds ``Crypto.Cipher.AES`` when it resolves.
 
 from __future__ import annotations
 
-__version__ = "0.1.5"
+__version__ = "0.1.6"
 
 import argparse
 import ast
 import importlib.util
+import keyword
+import os
 import sys
+import tempfile
 import tokenize
+import warnings
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -88,6 +92,24 @@ def _is_excluded(name: str, prefixes: Sequence[str]) -> bool:
     return any(name == p or name.startswith(p + ".") for p in prefixes)
 
 
+def _keep(name: str, *, local: set, excludes: Sequence[str],
+          stdlib: frozenset, include_stdlib: bool) -> bool:
+    """Whether *name* survives filtering -- decided before any probing.
+
+    Only a *bare* standard library name (``logging``) is dropped by default.
+    A dotted one (``logging.handlers``) is kept: PyInstaller bundles the
+    top-level package it can see, but a submodule reached only at runtime is
+    exactly the hidden import this tool exists to surface. Dropping by
+    top-level name threw those away along with the noise.
+    """
+    top = name.split(".")[0]
+    if top in local or _is_excluded(name, excludes):
+        return False
+    if not include_stdlib and "." not in name and top in stdlib:
+        return False
+    return True
+
+
 def _stdlib_names() -> frozenset:
     """Top-level standard library modules, for filtering the output."""
     names = getattr(sys, "stdlib_module_names", None)   # Python 3.10+
@@ -116,11 +138,16 @@ def _stdlib_names() -> frozenset:
 
 def scan(root: str | Path, *, local_modules: Iterable[str] = (),
          exclude_prefixes: Iterable[str] = (), resolve_submodules: bool = True,
-         include_stdlib: bool = False, skipped: list[str] | None = None) -> list[str]:
+         include_stdlib: bool = False, skipped: list[str] | None = None,
+         strict: bool = False,
+         exclude_paths: Iterable[str | Path] = ()) -> list[str]:
     """Return every import found under *root*, sorted and unique.
 
-    Standard library names are dropped by default: the generated module is meant
-    to list third-party dependencies, and ``import os`` in it is only noise.
+    Bare standard library names are dropped by default: the generated module
+    is meant to list dependencies, and ``import os`` in it is only noise.
+    Dotted standard library names (``logging.handlers``) are kept even then,
+    because a submodule reached only at runtime is a hidden import like any
+    other. ``include_stdlib=True`` keeps the bare names too.
 
     ``local_modules`` are top-level names that live next to the scanned files and
     are resolved by the runtime itself; excluding them keeps the generated module
@@ -137,13 +164,26 @@ def scan(root: str | Path, *, local_modules: Iterable[str] = (),
     — an editor's ``.#foo.py``, a half-saved file, a deliberately broken sample —
     raised ``SyntaxError`` out of a build step and produced no dependency module
     at all, so the frozen app died with ``ModuleNotFoundError`` at runtime. That
-    is exactly the symptom this tool exists to prevent. Callers that want the
-    strict behaviour can treat a non-empty *skipped* as an error.
+    is exactly the symptom this tool exists to prevent.
+
+    If *skipped* is not given, each skipped file raises a ``UserWarning``
+    instead of vanishing silently: a library caller who never hears about the
+    broken file ships an incomplete list believing it is complete. Pass
+    ``strict=True`` to raise ``ValueError`` after the scan if anything was
+    skipped (the CLI's ``--strict`` keeps its write-then-fail behaviour and
+    does not use this).
+
+    *exclude_paths* names files to leave out of the scan itself; the CLI uses
+    it for ``--out`` so a generated module inside ``--root`` does not feed its
+    own previous output back in as imports.
     """
     local = set(local_modules)
     excludes = tuple(exclude_prefixes)
-    stdlib = frozenset() if include_stdlib else _stdlib_names()
+    stdlib = _stdlib_names()
     names: set[str] = set()
+    probe_cache: dict[str, bool] = {}
+    excluded_files = {Path(p).resolve() for p in exclude_paths}
+    own_skipped: list[str] = []
 
     root_path = Path(root)
     if not root_path.is_dir():
@@ -155,6 +195,8 @@ def scan(root: str | Path, *, local_modules: Iterable[str] = (),
     for path in sorted(root_path.rglob("*.py")):
         if "__pycache__" in path.parts:
             continue
+        if excluded_files and path.resolve() in excluded_files:
+            continue
         if not path.is_file():
             # rglob matches a *directory* named e.g. "weird.py"; opening it raises
             # PermissionError, which is not a useful way to learn that.
@@ -162,13 +204,22 @@ def scan(root: str | Path, *, local_modules: Iterable[str] = (),
         try:
             source = _read_source(path)
             tree = ast.parse(source, filename=str(path))
-        except (SyntaxError, UnicodeDecodeError, OSError, ValueError) as exc:
+        except (SyntaxError, UnicodeDecodeError, OSError, ValueError,
+                RecursionError) as exc:
             # ValueError covers source with a null byte ("source code string
             # cannot contain null bytes"); OSError covers a file that vanished or
-            # cannot be read between rglob and open.
-            if skipped is None:
-                continue
-            skipped.append(f"{path}: {type(exc).__name__}: {exc}")
+            # cannot be read between rglob and open. RecursionError covers a
+            # pathologically nested expression: ast.parse recurses, and one such
+            # file used to abort the scan the same way a syntax error once did.
+            note = f"{path}: {type(exc).__name__}: {exc}"
+            own_skipped.append(note)
+            if skipped is not None:
+                skipped.append(note)
+            elif not strict:
+                # strict raises below with the full list; warning as well
+                # would report the same file twice.
+                warnings.warn(f"pyi_deps: skipped {note}", UserWarning,
+                              stacklevel=2)
             continue
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -185,14 +236,26 @@ def scan(root: str | Path, *, local_modules: Iterable[str] = (),
                     if alias.name == "*":
                         continue
                     full = node.module + "." + alias.name
-                    if _submodule_exists(full):
+                    # Filter before probing: find_spec imports the parent
+                    # package, so probing a name that will be dropped anyway
+                    # (excluded, local) runs import-time side effects the
+                    # caller explicitly asked to keep out of the build.
+                    if not _keep(full, local=local, excludes=excludes,
+                                 stdlib=stdlib, include_stdlib=include_stdlib):
+                        continue
+                    if full not in probe_cache:
+                        probe_cache[full] = _submodule_exists(full)
+                    if probe_cache[full]:
                         names.add(full)
 
+    if strict and own_skipped:
+        raise ValueError(
+            "pyi_deps: %d file(s) could not be parsed:\n%s"
+            % (len(own_skipped), "\n".join(own_skipped)))
     return sorted(
         n for n in names
-        if n.split(".")[0] not in local
-        and n.split(".")[0] not in stdlib
-        and not _is_excluded(n, excludes)
+        if _keep(n, local=local, excludes=excludes, stdlib=stdlib,
+                 include_stdlib=include_stdlib)
     )
 
 
@@ -210,15 +273,52 @@ def render(names: Iterable[str]) -> str:
     inside a ``try`` block is still seen and still pulled into the bundle. One
     ``try`` per name, not one around the block, because a single missing package
     would otherwise skip every import after it.
+
+    Names are validated as dotted identifiers and de-duplicated/sorted here,
+    not left to the caller: names from :func:`scan` come from an AST and are
+    always well-formed, but ``render`` is public API and interpolating an
+    unchecked string into generated code would let a stray newline inject
+    arbitrary statements into a module the entry script imports.
     """
+    unique: set[str] = set()
+    for name in names:
+        if (not isinstance(name, str) or not name
+                or any(not part.isidentifier() or keyword.iskeyword(part)
+                       for part in name.split("."))):
+            raise ValueError(f"pyi_deps: not a valid import name: {name!r}")
+        unique.add(name)
     body = "".join(
         "try:\n"
         f"    import {name}  # noqa: F401\n"
         "except ImportError:\n"
         "    pass  # optional dependency: PyInstaller still sees the import\n"
-        for name in names
+        for name in sorted(unique)
     )
     return HEADER + body
+
+
+def _write_atomic(out: Path, text: str) -> None:
+    """Write *text* to *out* via a same-directory temp file and os.replace.
+
+    Truncating the target in place left a half-written module behind if the
+    build was interrupted, and the next run scanned that debris. The temp
+    file lives in the same directory so the replace is a rename, not a copy.
+    """
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(out.parent),
+                                    prefix=out.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, out)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -239,11 +339,13 @@ def main(argv: list[str] | None = None) -> int:
                         help="exit 1 when any .py file could not be parsed")
     args = parser.parse_args(argv)
 
+    out = Path(args.out)
     skipped: list[str] = []
     try:
         names = scan(args.root, local_modules=args.local, exclude_prefixes=args.exclude,
                      resolve_submodules=not args.no_submodules,
-                     include_stdlib=args.include_stdlib, skipped=skipped)
+                     include_stdlib=args.include_stdlib, skipped=skipped,
+                     exclude_paths=[out])
     except FileNotFoundError as exc:
         # Argparse exits 2 for a bad invocation; this is one, and a traceback for a
         # mistyped path buries the one line the caller needs to read.
@@ -252,11 +354,7 @@ def main(argv: list[str] | None = None) -> int:
     for note in skipped:
         # stderr, so a build that redirects stdout still shows them.
         print(f"pyi_deps: skipped {note}", file=sys.stderr)
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    # Path.write_text(newline=...) only exists from 3.10; Path.open does the job on 3.9.
-    with out.open("w", encoding="utf-8", newline="\n") as handle:
-        handle.write(render(names))
+    _write_atomic(out, render(names))
     print(f"pyi_deps: {len(names)} imports -> {out}")
     if skipped and args.strict:
         # Write first, then fail: the partial list is still the best thing to

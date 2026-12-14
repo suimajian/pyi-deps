@@ -81,7 +81,8 @@ python -m pyi_deps --root stage/runtime --out stage/_deps.py \
 | `--local` | top-level name that is part of the app, so never emitted (repeatable) |
 | `--exclude` | import prefix to leave out of the build, e.g. `PIL` (repeatable) |
 | `--no-submodules` | skip `from package import module` resolution (cross-builds) |
-| `--include-stdlib` | also list `os`, `json`, … (off by default: the generated file is for dependencies) |
+| `--include-stdlib` | also list bare standard library names like `os`, `json` (off by default; dotted ones like `logging.handlers` are always listed) |
+| `--strict` | exit 1 if any `.py` file could not be parsed (the partial module is still written) |
 
 ## Every import is wrapped in `try/except`
 
@@ -115,9 +116,17 @@ As a library:
 ```python
 from pyi_deps import scan, render
 
-names = scan("stage/runtime", local_modules={"app"}, exclude_prefixes=("PIL",))
+skipped = []
+names = scan("stage/runtime", local_modules={"app"}, exclude_prefixes=("PIL",),
+             skipped=skipped)
+if skipped:
+    print("unparsable, imports missing:", *skipped, sep="\n  ")
 Path("stage/_deps.py").write_text(render(names), encoding="utf-8")
 ```
+
+Pass `skipped=` (or `strict=True` to raise instead) so an unparsable file
+cannot silently leave the list incomplete; without either, each skipped file
+emits a `UserWarning`.
 
 ## The submodule detail
 
@@ -145,10 +154,14 @@ the scan continues with the rest.
 - Only static `import` / `from ... import` statements. `importlib.import_module(var)`
   with a runtime-computed name is still your problem.
 - It collects *names*, not versions. Pair it with a pinned requirements file.
-- A syntax error in the tree is surfaced, not skipped: a broken file at build
-  time is better than a missing import at run time.
-- Standard library names are filtered out by default (`--include-stdlib` keeps
-  them). They are already bundled; listing them only hides the real ones.
+- A file that cannot be parsed (syntax error, bad encoding, pathological
+  nesting) is skipped and reported, not fatal: aborting produced no module at
+  all, which is worse. `--strict` turns any skip into a failing exit code.
+- Bare standard library names are filtered out by default (`--include-stdlib`
+  keeps them); they are already bundled and listing them only hides the real
+  ones. Dotted standard library submodules (`logging.handlers`,
+  `email.mime.text`) are always listed — reached only at runtime, they are
+  hidden imports like any other.
 - Relative imports (`from . import x`) are ignored — a staged build directory has
   no package context to resolve them against.
 - It does not read the installed distributions' `top_level.txt`; what is on disk
@@ -165,8 +178,20 @@ the scan continues with the rest.
 
 ## Status
 
-0.1.5 — on PyPI (`pip install pyi-deps`); 0.1.1 is yanked and 0.1.0 is yanked as
-well. 0.1.5 stops a broken parent package from taking the scan down: resolving
+0.1.6 — on PyPI (`pip install pyi-deps`); 0.1.1 is yanked and 0.1.0 is yanked as
+well. 0.1.6 keeps dotted standard library submodules (`logging.handlers`) in
+the default output instead of filtering by top-level name — the exact hidden
+import from the story above was being thrown away. Excluded and local
+packages are no longer probed with `find_spec` at all (probing imports the
+parent, so `--exclude` now means "do not touch"), probes are cached,
+`render()` validates names instead of interpolating them unchecked, a
+pathologically nested file no longer aborts the scan, skipped files warn
+when the library caller passes no `skipped=` list, and `--out` inside
+`--root` no longer feeds the previous generated module back into the scan
+(writes are atomic now, too). Publishing is a single OIDC path: a `v*` tag
+runs the tests, then publishes via Trusted Publishing and attaches sdist +
+wheel to the GitHub release; the old token-based publish job is gone.
+0.1.5 stops a broken parent package from taking the scan down: resolving
 `from pkg import name` calls `find_spec`, which imports `pkg`, so a package whose
 import raises (missing native dependency, absent config, a hard `sys.exit`) used
 to escape as an arbitrary exception and produce no dependency module at all. Any
@@ -183,8 +208,7 @@ aborts the scan, and a mistyped `--root` is an argument error instead of a silen
 "0 imports" that hides every dependency. 0.1.1 shipped without `__main__.py`, so
 `python -m pyi_deps` failed; 0.1.0 additionally carried the pre-release README.
 Trusted Publishing (OIDC) does the upload,
-so no token lives in this repository. Tags (`v*`) build sdist + wheel and attach
-them to the GitHub release.
+so no token lives in this repository.
 
 ## Tests
 
@@ -192,7 +216,7 @@ them to the GitHub release.
 python -m pytest -q
 ```
 
-Twenty-six cases, including a directory with one good file and one that does not
+Thirty-four cases, including a directory with one good file and one that does not
 parse, to prove the good file's imports still come out.
 
 ## Licence

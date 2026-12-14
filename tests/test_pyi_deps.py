@@ -312,3 +312,115 @@ def test_a_parent_package_that_exits_does_not_kill_the_scan(tmp_path, monkeypatc
 
     monkeypatch.setattr(pyi_deps.importlib.util, "find_spec", exiting)
     assert scan(root) == ["boom.pkg"]
+
+
+# --- regressions fixed in 0.1.6 ----------------------------------------------
+
+
+def test_dotted_stdlib_submodule_is_kept_by_default(tmp_path):
+    """``logging.handlers`` is the hidden import from the README's own story.
+
+    Filtering by top-level name dropped it together with bare ``logging``;
+    only the bare name is noise, the dotted submodule is the point.
+    """
+    root = _tree(tmp_path, {
+        "a.py": "import os\nimport logging\nimport logging.handlers\n"
+                "from logging import handlers\nfrom email.mime import text\n",
+    })
+    names = scan(root)
+    assert "logging.handlers" in names
+    assert "email.mime.text" in names
+    assert "logging" not in names and "os" not in names
+
+
+def test_excluded_and_local_packages_are_not_probed(tmp_path, monkeypatch):
+    """--exclude must mean "do not touch": find_spec imports the parent."""
+    root = _tree(tmp_path, {
+        "a.py": "from PIL import Image\nfrom config import settings\n"
+                "import requests\n",
+    })
+    probed = []
+
+    def recording(name, *a, **kw):
+        probed.append(name)
+        return None
+
+    monkeypatch.setattr(pyi_deps.importlib.util, "find_spec", recording)
+    names = scan(root, local_modules={"config"}, exclude_prefixes=("PIL",))
+    assert names == ["requests"]
+    assert probed == [], f"filtered names were probed: {probed}"
+
+
+def test_submodule_probe_is_cached(tmp_path, monkeypatch):
+    root = _tree(tmp_path, {
+        "a.py": "from json import decoder\n",
+        "b.py": "from json import decoder\n",
+    })
+    calls = []
+    real = pyi_deps.importlib.util.find_spec
+
+    def counting(name, *a, **kw):
+        calls.append(name)
+        return real(name, *a, **kw)
+
+    monkeypatch.setattr(pyi_deps.importlib.util, "find_spec", counting)
+    assert "json.decoder" in scan(root)
+    assert calls.count("json.decoder") == 1
+
+
+def test_render_rejects_injection_and_dedupes():
+    with pytest.raises(ValueError):
+        render(["os\nimport subprocess; subprocess.run(['x'])"])
+    with pytest.raises(ValueError):
+        render(["class"])            # keyword, not an importable name
+    with pytest.raises(ValueError):
+        render(["os..path"])
+    with pytest.raises(ValueError):
+        render([""])
+    src = render(["requests", "os", "requests"])
+    assert src.count("import requests") == 1
+    assert src.index("import os") < src.index("import requests")
+    compile(src, "<generated>", "exec")
+
+
+def test_recursion_error_file_is_skipped_not_fatal(tmp_path, monkeypatch):
+    root = _tree(tmp_path, {"good.py": "import requests\n", "deep.py": "x = 1\n"})
+    real_parse = pyi_deps.ast.parse
+
+    def recursing(source, filename="<unknown>", *a, **kw):
+        if "deep.py" in filename:
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_parse(source, filename, *a, **kw)
+
+    monkeypatch.setattr(pyi_deps.ast, "parse", recursing)
+    skipped: list[str] = []
+    assert scan(root, resolve_submodules=False, skipped=skipped) == ["requests"]
+    assert len(skipped) == 1 and "RecursionError" in skipped[0]
+
+
+def test_skipped_file_warns_when_no_skipped_list_given(tmp_path):
+    """Library callers must not silently ship an incomplete list."""
+    root = _tree(tmp_path, {"good.py": "import requests\n", "bad.py": "x = (\n"})
+    with pytest.warns(UserWarning, match="bad.py"):
+        assert scan(root, resolve_submodules=False) == ["requests"]
+
+
+def test_scan_strict_raises_on_skipped_file(tmp_path):
+    root = _tree(tmp_path, {"good.py": "import requests\n", "bad.py": "x = (\n"})
+    with pytest.raises(ValueError, match="bad.py"):
+        scan(root, resolve_submodules=False, strict=True)
+
+
+def test_out_inside_root_does_not_feed_itself_back(tmp_path):
+    """A previous _deps.py under --root must not resurrect deleted imports."""
+    root = _tree(tmp_path, {
+        "app.py": "import requests\n",
+        "_deps.py": "import stale_dep\n",
+    })
+    out = root / "_deps.py"
+    assert main(["--root", str(root), "--out", str(out)]) == 0
+    text = out.read_text(encoding="utf-8")
+    assert "import requests" in text
+    assert "stale_dep" not in text
+    # Atomic write: no temp debris left next to the output.
+    assert [p.name for p in root.iterdir() if p.suffix == ".tmp"] == []
